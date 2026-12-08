@@ -1,4 +1,7 @@
-use std::path::{Path, PathBuf};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 use git2::{
     cert::Cert, AutotagOption, CertificateCheckStatus, Config, Cred, CredentialType, FetchOptions,
@@ -329,7 +332,14 @@ fn check_certificate(
 ) -> Result<CertificateCheckStatus, git2::Error> {
     if let Some(hostkey) = certificate.as_hostkey().and_then(|h| h.hostkey()) {
         trace!("Loading {}", GLOBAL_KNOWN_HOSTS);
-        match KnownHosts::read_file(GLOBAL_KNOWN_HOSTS) {
+        let input = match fs::read_to_string(GLOBAL_KNOWN_HOSTS) {
+            Ok(input) => input,
+            Err(error) => {
+                trace!("Could not load {}: {}", GLOBAL_KNOWN_HOSTS, error);
+                return Ok(CertificateCheckStatus::CertificatePassthrough);
+            }
+        };
+        match KnownHosts::new(&input).collect::<Result<Vec<_>, _>>() {
             Ok(entries) => {
                 for entry in entries {
                     if host_matches_patterns(host, entry.host_patterns()) {
