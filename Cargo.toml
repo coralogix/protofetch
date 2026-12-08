@@ -46,7 +46,8 @@ rayon = "1.10.0"
 regex-lite = "0.1.6"
 serde = { version = "1.0.219", features = ["derive"] }
 sha2 = "0.10.9"
-ssh-key = "0.6.7"
+# Parse known_hosts entries without enabling ssh-key/std, which retains optional RSA dependencies.
+ssh-key = { version = "0.6.7", default-features = false, features = ["alloc", "ecdsa"] }
 thiserror = "2.0.12"
 toml = { version = "0.9.6", features = ["preserve_order"] }
 

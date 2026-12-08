@@ -6,6 +6,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- Remove unused RSA dependencies (CVE-2023-49092) from the Cargo lockfile while retaining SSH public host-key parsing.
+
 ## [0.1.22](https://github.com/coralogix/protofetch/compare/v0.1.21...v0.1.22) - 2026-10-29
 
 ### Fixed
