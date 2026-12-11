@@ -6,9 +6,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Security
+## [0.1.23](https://github.com/coralogix/protofetch/compare/v0.1.22...v0.1.23) - 2026-12-11
 
-- Remove unused RSA dependencies (CVE-2023-49092) from the Cargo lockfile while retaining SSH public host-key parsing.
+### Fixed
+
+- remove unused RSA dependencies from the lockfile ([#277](https://github.com/coralogix/protofetch/pull/277))
+- migrate GitHub targets with repository subpaths ([#274](https://github.com/coralogix/protofetch/pull/274))
+- flatten repository cache paths ([#275](https://github.com/coralogix/protofetch/pull/275))
+- support nested repository paths ([#273](https://github.com/coralogix/protofetch/pull/273))
+- recreate cached worktrees whose directory is missing ([#259](https://github.com/coralogix/protofetch/pull/259))
+- fail --locked instead of rewriting the lock file ([#257](https://github.com/coralogix/protofetch/pull/257))
+
+### Other
+
+- update flake.lock ([#276](https://github.com/coralogix/protofetch/pull/276))
+- fetch locked commits without history ([#260](https://github.com/coralogix/protofetch/pull/260))
+- pin fetched locked commits under refs/protofetch/commits ([#262](https://github.com/coralogix/protofetch/pull/262))
+- replace retired macOS runners ([#261](https://github.com/coralogix/protofetch/pull/261))
+- update flake.lock ([#256](https://github.com/coralogix/protofetch/pull/256))
 
 ## [0.1.22](https://github.com/coralogix/protofetch/compare/v0.1.21...v0.1.22) - 2026-10-29
 
