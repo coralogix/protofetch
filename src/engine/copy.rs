@@ -1,8 +1,9 @@
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    ffi::{OsStr, OsString},
     fs::File,
     io::{BufRead as _, BufReader},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 use log::{debug, trace, warn};
@@ -12,6 +13,7 @@ use thiserror::Error;
 use crate::{
     cache::RepositoryCache,
     engine::model::{ResolvedDependency, ResolvedModule, ResolvedRootModule},
+    git::backend::types::{GitOid, TreeEntry, TreeEntryKind},
     model::protofetch::{Coordinate, DenyPolicies, ModuleName},
 };
 
@@ -86,16 +88,52 @@ where
         .num_threads(parallelism.max(1))
         .build()?
         .install(|| {
-            let worktrees = resolved
-                .modules
+            // Every distinct commit is listed and checked out once, grouped
+            // by repository so each one is opened a single time.
+            let mut commits: HashMap<&Coordinate, Vec<&str>> = HashMap::new();
+            for module in &resolved.modules {
+                let commits = commits.entry(&module.coordinate).or_default();
+                if !commits.contains(&module.commit_hash.as_str()) {
+                    commits.push(&module.commit_hash);
+                }
+            }
+            let per_coordinate = commits
                 .par_iter()
-                .map(|module| {
-                    cache
-                        .create_worktree(&module.coordinate, &module.commit_hash)
-                        .map(|path| (module.name.clone(), path))
-                        .map_err(ProtoError::Cache)
+                .map(|(coordinate, commits)| {
+                    let mut worktrees = Vec::with_capacity(commits.len());
+                    for commit in commits {
+                        let worktree = cache
+                            .create_worktree(coordinate, commit)
+                            .map_err(ProtoError::Cache)?;
+                        worktrees.push(worktree);
+                    }
+                    let trees = cache
+                        .list_trees(coordinate, commits)
+                        .map_err(ProtoError::Cache)?;
+                    Ok((*coordinate, commits, worktrees, trees))
                 })
-                .collect::<Result<HashMap<_, _>, _>>()?;
+                .collect::<Result<Vec<_>, ProtoError>>()?;
+
+            let mut checkouts = HashMap::with_capacity(resolved.modules.len());
+            for (coordinate, commits, coordinate_worktrees, coordinate_files) in per_coordinate {
+                for ((commit, worktree), entries) in commits
+                    .iter()
+                    .zip(coordinate_worktrees)
+                    .zip(coordinate_files)
+                {
+                    let tree = TreeNode::from_entries(entries, &worktree);
+                    // Git writes ".git"; alternate casing probes the checkout's filesystem.
+                    let case_insensitive = worktree.join(".GIT").is_file();
+                    checkouts.insert(
+                        (coordinate, *commit),
+                        Checkout {
+                            worktree,
+                            tree,
+                            case_insensitive,
+                        },
+                    );
+                }
+            }
 
             let modules = resolved
                 .modules
@@ -104,7 +142,7 @@ where
                 .collect::<HashMap<_, _>>();
 
             let mut context = Context {
-                worktrees,
+                checkouts,
                 modules,
                 plan: Vec::new(),
                 by_source: HashMap::new(),
@@ -114,7 +152,6 @@ where
                 active_dependencies: Vec::new(),
                 additional_transitive_dependencies: Vec::new(),
                 unresolved_imports: Default::default(),
-                proto_files: HashMap::new(),
             };
 
             plan_copies(resolved.dependencies.iter().collect(), &mut context)?;
@@ -331,7 +368,7 @@ fn collect_not_denied_files(
     dependency: &ResolvedDependency,
     context: &mut Context,
 ) -> Result<Vec<ProtoSource>, ProtoError> {
-    let worktree = context.worktree(&dependency.name).clone();
+    let module = context.module(&dependency.name);
 
     let mut content_roots = dependency
         .rules
@@ -344,84 +381,235 @@ fn collect_not_denied_files(
         content_roots.push(PathBuf::default());
     }
 
-    let protos = context.proto_files(worktree, content_roots)?;
+    let checkout = context
+        .checkouts
+        .get(&(&module.coordinate, module.commit_hash.as_str()))
+        .expect("Internal invariant violated: no checkout for the already resolved module");
 
-    let protos = protos
-        .into_iter()
-        .filter(|proto| {
-            if context.should_deny_file(&proto.package_path) {
-                trace!(
-                    "Denied proto file {} for dependency {}",
-                    proto.package_path.display(),
-                    dependency.name,
-                );
-                false
-            } else {
-                true
-            }
-        })
-        .collect::<Vec<_>>();
+    let protos = proto_sources(
+        checkout.worktree.clone(),
+        &checkout.tree,
+        content_roots,
+        checkout.case_insensitive,
+    )?
+    .into_iter()
+    .filter(|proto| {
+        if context.should_deny_file(&proto.package_path) {
+            trace!(
+                "Denied proto file {} for dependency {}",
+                proto.package_path.display(),
+                dependency.name,
+            );
+            false
+        } else {
+            true
+        }
+    })
+    .collect::<Vec<_>>();
 
     Ok(protos)
 }
 
-// Recursively finds all .proto files in the given directories and its subdirectories,
-// returning their relative paths to the closest root.
-// Provided worktree path must be absolute.
-fn find_proto_files(
-    worktree: PathBuf,
-    mut content_roots: Vec<PathBuf>,
-) -> Result<Vec<ProtoSource>, ProtoError> {
-    fn rec(
-        worktree: &Path,
-        content_root: &Path,
-        dir: &Path,
-        files: &mut Vec<ProtoSource>,
-        cutoff: &HashSet<PathBuf>,
-    ) -> Result<(), ProtoError> {
-        for entry in std::fs::read_dir(dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            // The entry's file type usually comes from read_dir itself, which saves
-            // a stat per entry. It does not follow symlinks, so stat those to keep
-            // following symlinked directories, and fall back to a stat on errors.
-            let is_dir = match entry.file_type() {
-                Ok(file_type) if !file_type.is_symlink() => file_type.is_dir(),
-                _ => path.is_dir(),
-            };
-            if is_dir {
-                if !cutoff.contains(&path) {
-                    rec(worktree, content_root, &path, files, cutoff)?;
-                }
-            } else if let Some(extension) = path.extension() {
-                if extension == "proto" {
-                    if let Ok(path) = path.strip_prefix(worktree) {
-                        if let Ok(package_path) = path.strip_prefix(content_root) {
-                            files.push(ProtoSource {
-                                worktree: worktree.to_path_buf(),
-                                content_root: content_root.to_path_buf(),
-                                package_path: package_path.to_path_buf(),
-                            });
+enum TreeNode {
+    Dir(BTreeMap<OsString, TreeNode>),
+    Blob(GitOid),
+    Link(PathBuf),
+}
+
+impl TreeNode {
+    fn from_entries(entries: Vec<TreeEntry>, worktree: &Path) -> Self {
+        let mut root = Self::Dir(BTreeMap::new());
+        for entry in entries {
+            let mut node = &mut root;
+            let mut components = entry.path.iter().peekable();
+            while let Some(part) = components.next() {
+                let Self::Dir(children) = node else {
+                    unreachable!("git tree entry has a non-directory parent");
+                };
+                if components.peek().is_none() {
+                    // A checkout with symlinks disabled stores the link target as a file.
+                    let leaf = match entry.kind {
+                        TreeEntryKind::Symlink { target }
+                            if !worktree
+                                .join(&entry.path)
+                                .symlink_metadata()
+                                .is_ok_and(|m| m.is_file()) =>
+                        {
+                            Self::Link(target)
                         }
+                        _ => Self::Blob(entry.oid),
+                    };
+                    children.insert(part.to_owned(), leaf);
+                    break;
+                }
+                node = children
+                    .entry(part.to_owned())
+                    .or_insert_with(|| Self::Dir(BTreeMap::new()));
+            }
+        }
+        root
+    }
+
+    fn at(&self, path: &Path) -> Option<&Self> {
+        let mut node = self;
+        for part in path.iter() {
+            let Self::Dir(children) = node else {
+                return None;
+            };
+            node = children.get(part)?;
+        }
+        Some(node)
+    }
+
+    // Resolve inside the Git tree, following links before processing subsequent '..'.
+    fn resolve(
+        &self,
+        mut path: PathBuf,
+        suffix: &Path,
+        case_insensitive: bool,
+        remaining_links: &mut usize,
+    ) -> Option<(PathBuf, &Self)> {
+        let mut node = self.at(&path)?;
+        for component in suffix.components() {
+            let Self::Dir(children) = node else {
+                return None;
+            };
+            match component {
+                Component::Normal(part) => {
+                    let entry = children.get_key_value(part).or_else(|| {
+                        if !case_insensitive {
+                            return None;
+                        }
+                        let mut matches = children
+                            .iter()
+                            .filter(|(name, _)| equal_ignoring_case(name, part));
+                        let entry = matches.next()?;
+                        matches.next().is_none().then_some(entry)
+                    })?;
+                    node = entry.1;
+                    if let Self::Link(target) = node {
+                        *remaining_links = remaining_links.checked_sub(1)?;
+                        (path, node) =
+                            self.resolve(path, target, case_insensitive, remaining_links)?;
+                    } else {
+                        path.push(entry.0);
+                    }
+                }
+                Component::ParentDir if path.pop() => node = self.at(&path)?,
+                Component::CurDir => {}
+                _ => return None,
+            }
+        }
+        Some((path, node))
+    }
+}
+
+fn equal_ignoring_case(a: &OsStr, b: &OsStr) -> bool {
+    a == b
+        || matches!((a.to_str(), b.to_str()), (Some(a), Some(b)) if a.to_lowercase() == b.to_lowercase())
+}
+
+fn path_eq(a: &Path, b: &Path, case_insensitive: bool) -> bool {
+    a == b
+        || (case_insensitive
+            && a.iter().count() == b.iter().count()
+            && a.iter().zip(b).all(|(a, b)| equal_ignoring_case(a, b)))
+}
+
+const MAX_SYMLINK_DEPTH: usize = 40;
+
+struct ProtoWalk<'a> {
+    tree: &'a TreeNode,
+    case_insensitive: bool,
+    content_root: &'a Path,
+    cutoff: &'a [PathBuf],
+    ancestors: HashSet<PathBuf>,
+    files: Vec<(PathBuf, GitOid)>,
+}
+
+impl ProtoWalk<'_> {
+    fn visit(
+        &mut self,
+        path: PathBuf,
+        node: &TreeNode,
+        package_path: &Path,
+    ) -> Result<(), ProtoError> {
+        match node {
+            TreeNode::Dir(children) => {
+                let source = self.content_root.join(package_path);
+                if self
+                    .cutoff
+                    .iter()
+                    .any(|root| path_eq(root, &source, self.case_insensitive))
+                {
+                    return Ok(());
+                }
+                if !self.ancestors.insert(path.clone()) {
+                    return Err(ProtoError::BadPath(format!(
+                        "symlink cycle at {}",
+                        source.display()
+                    )));
+                }
+                for (name, child) in children {
+                    self.visit(path.join(name), child, &package_path.join(name))?;
+                }
+                self.ancestors.remove(&path);
+            }
+            TreeNode::Blob(oid) if package_path.extension().is_some_and(|ext| ext == "proto") => {
+                self.files.push((package_path.to_path_buf(), oid.clone()));
+            }
+            TreeNode::Link(target) => {
+                let mut remaining_links = MAX_SYMLINK_DEPTH - 1;
+                if let Some((resolved, node)) = self.tree.resolve(
+                    path.parent().unwrap_or(Path::new("")).to_path_buf(),
+                    target,
+                    self.case_insensitive,
+                    &mut remaining_links,
+                ) {
+                    // A link directly under its own target would revisit the same subtree.
+                    if !path.starts_with(&resolved) {
+                        self.visit(resolved, node, package_path)?;
                     }
                 }
             }
+            TreeNode::Blob(_) => {}
         }
-
         Ok(())
     }
+}
 
-    content_roots.sort_by_key(|content_root| content_root.as_os_str().len());
-
-    let mut files = Vec::<ProtoSource>::new();
-    let mut cutoff = HashSet::<PathBuf>::new();
-
-    for content_root in content_roots.into_iter().rev() {
-        let root_path = worktree.join(&content_root);
-        if root_path.is_dir() {
-            rec(&worktree, &content_root, &root_path, &mut files, &cutoff)?;
+fn proto_sources(
+    worktree: PathBuf,
+    tree: &TreeNode,
+    mut content_roots: Vec<PathBuf>,
+    case_insensitive: bool,
+) -> Result<Vec<ProtoSource>, ProtoError> {
+    content_roots.sort_by_key(|root| root.as_os_str().len());
+    content_roots.reverse();
+    let mut files = Vec::new();
+    for (index, content_root) in content_roots.iter().enumerate() {
+        let mut remaining_links = MAX_SYMLINK_DEPTH;
+        if let Some((path, node @ TreeNode::Dir(_))) = tree.resolve(
+            PathBuf::new(),
+            content_root,
+            case_insensitive,
+            &mut remaining_links,
+        ) {
+            let mut walk = ProtoWalk {
+                tree,
+                case_insensitive,
+                content_root,
+                cutoff: &content_roots[..index],
+                ancestors: HashSet::new(),
+                files: Vec::new(),
+            };
+            walk.visit(path, node, Path::new(""))?;
+            files.extend(walk.files.into_iter().map(|(package_path, _)| ProtoSource {
+                worktree: worktree.clone(),
+                content_root: content_root.clone(),
+                package_path,
+            }));
         }
-        cutoff.insert(root_path);
     }
     Ok(files)
 }
@@ -519,8 +707,15 @@ fn files_differ(a: &Path, b: &Path) -> Result<bool, ProtoError> {
     Ok(a != b)
 }
 
+/// The worktree and enumerated proto files of a distinct (repository, commit).
+struct Checkout {
+    worktree: PathBuf,
+    tree: TreeNode,
+    case_insensitive: bool,
+}
+
 struct Context<'m> {
-    worktrees: HashMap<ModuleName, PathBuf>,
+    checkouts: HashMap<(&'m Coordinate, &'m str), Checkout>,
     modules: HashMap<ModuleName, &'m ResolvedModule>,
     // The plan of which files to copy from where to where
     plan: Vec<ProtoFileMapping<'m>>,
@@ -533,10 +728,6 @@ struct Context<'m> {
     active_dependencies: Vec<&'m ResolvedDependency>,
     additional_transitive_dependencies: Vec<&'m ResolvedDependency>,
     unresolved_imports: Vec<(&'m ResolvedModule, PathBuf)>,
-    // Memoized results of find_proto_files, keyed by worktree and content roots.
-    // The same module is reached once per path through the dependency graph,
-    // so without this its worktree would be walked again on every visit.
-    proto_files: HashMap<(PathBuf, Vec<PathBuf>), Vec<ProtoSource>>,
 }
 
 impl<'m> Context<'m> {
@@ -544,26 +735,6 @@ impl<'m> Context<'m> {
         self.modules
             .get(name)
             .expect("Internal invariant violated: no information about the already resolved module")
-    }
-
-    fn worktree(&self, name: &ModuleName) -> &PathBuf {
-        self.worktrees
-            .get(name)
-            .expect("Internal invariant violated: no worktree for the already resolved module")
-    }
-
-    fn proto_files(
-        &mut self,
-        worktree: PathBuf,
-        content_roots: Vec<PathBuf>,
-    ) -> Result<Vec<ProtoSource>, ProtoError> {
-        let key = (worktree, content_roots);
-        if let Some(protos) = self.proto_files.get(&key) {
-            return Ok(protos.clone());
-        }
-        let protos = find_proto_files(key.0.clone(), key.1.clone())?;
-        self.proto_files.insert(key, protos.clone());
-        Ok(protos)
     }
 
     fn add_mapping(&mut self, mapping: ProtoFileMapping<'m>) {
@@ -748,6 +919,7 @@ impl<'m> Context<'m> {
 
 struct PruneContext<'m> {
     root: &'m ResolvedModule,
+    // Set of files that are still needed in the current pruning.
     remaining: HashSet<PathBuf>,
     seen: HashSet<PathBuf>,
 }
@@ -766,30 +938,193 @@ impl<'m> PruneContext<'m> {
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
-    #[test]
-    fn find_proto_files_follows_symlinked_directories() {
-        let dir = tempfile::tempdir().unwrap();
-        let worktree = dir.path().canonicalize().unwrap();
-        std::fs::create_dir_all(worktree.join("real/pkg")).unwrap();
-        std::fs::write(worktree.join("real/pkg/a.proto"), "").unwrap();
-        std::fs::write(worktree.join("real/pkg/readme.md"), "").unwrap();
-        std::os::unix::fs::symlink(worktree.join("real"), worktree.join("linked")).unwrap();
+    fn oid(n: u8) -> GitOid {
+        GitOid::from_hex(n.to_string().repeat(40))
+    }
 
-        let mut files = find_proto_files(worktree, vec![PathBuf::default()])
-            .unwrap()
+    fn blob(path: &str, n: u8) -> TreeEntry {
+        TreeEntry {
+            path: PathBuf::from(path),
+            oid: oid(n),
+            kind: TreeEntryKind::Blob,
+        }
+    }
+
+    fn symlink(path: &str, target: &str, n: u8) -> TreeEntry {
+        TreeEntry {
+            path: PathBuf::from(path),
+            oid: oid(n),
+            kind: TreeEntryKind::Symlink {
+                target: PathBuf::from(target),
+            },
+        }
+    }
+
+    fn sources(tree: &TreeNode, roots: &[&str], case_insensitive: bool) -> Vec<ProtoSource> {
+        proto_sources(
+            PathBuf::new(),
+            tree,
+            roots.iter().map(PathBuf::from).collect(),
+            case_insensitive,
+        )
+        .unwrap()
+    }
+
+    fn paths(entries: Vec<TreeEntry>) -> Vec<PathBuf> {
+        let tree = TreeNode::from_entries(entries, Path::new(""));
+        sources(&tree, &[""], false)
             .into_iter()
-            .map(|proto| proto.package_path)
-            .collect::<Vec<_>>();
-        files.sort();
+            .map(|source| source.package_path)
+            .collect()
+    }
 
+    #[test]
+    fn follows_directory_symlinks() {
         assert_eq!(
-            files,
-            vec![
-                PathBuf::from("linked/pkg/a.proto"),
-                PathBuf::from("real/pkg/a.proto"),
+            paths(vec![
+                blob("real/pkg/a.proto", 1),
+                blob("real/pkg/readme.md", 2),
+                symlink("linked", "real", 3),
+            ]),
+            [
+                Path::new("linked/pkg/a.proto"),
+                Path::new("real/pkg/a.proto")
             ]
         );
+    }
+
+    #[test]
+    fn follows_file_link_chains_with_proto_names() {
+        assert_eq!(
+            paths(vec![
+                blob("real.txt", 1),
+                symlink("a.proto", "b.proto", 2),
+                symlink("b.proto", "real.txt", 3),
+                symlink("ignored.txt", "b.proto", 4),
+            ]),
+            [Path::new("a.proto"), Path::new("b.proto")]
+        );
+    }
+
+    #[test]
+    fn skips_links_escaping_the_repository() {
+        assert_eq!(
+            paths(vec![
+                blob("pkg/a.proto", 1),
+                symlink("abs", "/outside", 2),
+                symlink("up", "../outside", 3),
+                symlink("a/out", "../../pkg", 4),
+            ]),
+            [Path::new("pkg/a.proto")]
+        );
+    }
+
+    #[test]
+    fn skips_self_nested_links() {
+        assert_eq!(
+            paths(vec![blob("a/x.proto", 1), symlink("a/l", ".", 2)]),
+            [Path::new("a/x.proto")]
+        );
+    }
+
+    #[test]
+    fn attributes_paths_to_the_deepest_directory_root() {
+        let tree = TreeNode::from_entries(
+            vec![
+                blob("real/pkg/a.proto", 1),
+                blob("x.proto", 2),
+                symlink("linked", "real", 3),
+            ],
+            Path::new(""),
+        );
+        let actual = sources(&tree, &["", "linked/pkg", "x.proto"], false)
+            .into_iter()
+            .map(|source| (source.content_root, source.package_path))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            actual,
+            [
+                ("linked/pkg".into(), "a.proto".into()),
+                ("".into(), "real/pkg/a.proto".into()),
+                ("".into(), "x.proto".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn longest_content_root_is_first_for_colliding_outputs() {
+        let tree = TreeNode::from_entries(
+            vec![blob("a/types.proto", 1), blob("longer/types.proto", 2)],
+            Path::new(""),
+        );
+        assert_eq!(
+            sources(&tree, &["a", "longer"], false)[0].content_root,
+            Path::new("longer")
+        );
+    }
+
+    #[test]
+    fn resolves_intermediate_symlink_before_parent_component() {
+        let tree = TreeNode::from_entries(
+            vec![
+                symlink("alias.proto", "dir/../a.proto", 3),
+                symlink("dir", "real/sub", 4),
+                blob("real/a.proto", 1),
+                blob("real/sub/other.proto", 2),
+            ],
+            Path::new(""),
+        );
+        let mut remaining_links = MAX_SYMLINK_DEPTH;
+        let resolved = tree.resolve(
+            PathBuf::new(),
+            Path::new("alias.proto"),
+            false,
+            &mut remaining_links,
+        );
+        assert!(matches!(resolved, Some((_, TreeNode::Blob(id))) if id == &oid(1)));
+    }
+
+    #[test]
+    fn unrelated_symlink_cycle_does_not_break_selected_root() {
+        let tree = TreeNode::from_entries(
+            vec![
+                blob("proto/a.proto", 1),
+                blob("b/f.txt", 2),
+                symlink("a/l", "../b", 3),
+                symlink("b/m", "../a", 4),
+            ],
+            Path::new(""),
+        );
+        let files = sources(&tree, &["proto"], false);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].package_path, Path::new("a.proto"));
+        assert!(matches!(
+            proto_sources(PathBuf::new(), &tree, vec![PathBuf::new()], false),
+            Err(ProtoError::BadPath(message)) if message.contains("symlink cycle")
+        ));
+    }
+
+    #[test]
+    fn resolves_content_root_spelling_on_case_insensitive_checkout() {
+        let tree = TreeNode::from_entries(vec![blob("proto/types.proto", 1)], Path::new(""));
+        assert!(sources(&tree, &["Proto"], false).is_empty());
+        let files = sources(&tree, &["", "Proto"], true);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].content_root, Path::new("Proto"));
+        assert_eq!(files[0].package_path, Path::new("types.proto"));
+    }
+
+    #[test]
+    fn skips_directory_symlink_checked_out_as_regular_file() {
+        let worktree = tempfile::tempdir().unwrap();
+        std::fs::write(worktree.path().join("alias"), "proto").unwrap();
+        let tree = TreeNode::from_entries(
+            vec![symlink("alias", "proto", 2), blob("proto/types.proto", 1)],
+            worktree.path(),
+        );
+        let files = sources(&tree, &[""], false);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].package_path, Path::new("proto/types.proto"));
     }
 
     #[test]
