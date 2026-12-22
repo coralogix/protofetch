@@ -6,6 +6,10 @@ use crate::{
 use super::{RepositoryCache, TreeEntry};
 
 impl RepositoryCache for ProtofetchGitCache {
+    fn is_case_insensitive(&self) -> bool {
+        self.is_case_insensitive()
+    }
+
     fn fetch(
         &self,
         coordinate: &Coordinate,
