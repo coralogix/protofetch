@@ -94,6 +94,45 @@ fn single_file_dep() {
 }
 
 #[test]
+fn longest_content_root_wins_when_outputs_collide() {
+    let mut world = TestWorld::new();
+    world.create_repo(
+        "repo1",
+        &[
+            ("a/types.proto", "message A {}"),
+            ("longer/types.proto", "message Longer {}"),
+        ],
+    );
+    world.write_project_files(
+        r#"name = "test"
+[repo1]
+url = "repo1"
+branch = "main"
+content_roots = ["a", "longer"]"#,
+        None,
+    );
+    let result = world.fetch_project(LockMode::Update);
+    assert!(result.snapshot_tree().contains("message Longer {}"));
+}
+
+#[test]
+fn content_root_matches_the_cache_filesystem_case_rules() {
+    let mut world = TestWorld::new();
+    let repo = world.create_repo("repo1", &[("proto/types.proto", "message Types {}")]);
+    let insensitive = repo.repository().workdir().unwrap().join("Proto").is_dir();
+    world.write_project_files(
+        r#"name = "test"
+[repo1]
+url = "repo1"
+branch = "main"
+content_roots = ["Proto"]"#,
+        None,
+    );
+    let result = world.fetch_project(LockMode::Update);
+    assert_eq!(result.snapshot_tree().contains("types.proto"), insensitive);
+}
+
+#[test]
 fn fetch_with_checkout_symlinks_disabled() {
     let mut world = TestWorld::from_fixture("single_file_dep");
     world.fetch_project(LockMode::Update);
@@ -128,7 +167,14 @@ fn fetch_with_checkout_symlinks_disabled() {
     .unwrap();
 
     world.clear_output();
-    let result = world.fetch_project(LockMode::Update);
+    world
+        .update(LockUpdateMode::ReconcileAndUpdate(vec![
+            DependencyUpdate::Latest {
+                name: "repo1".into(),
+            },
+        ]))
+        .unwrap();
+    let result = world.fetch_project(LockMode::Locked);
     assert_output_contains(&result, &["proto/hello.proto", "alias/hello.proto"]);
     let cache = world.cache_repository("repo1");
     assert!(cache.worktrees().unwrap().is_empty());
