@@ -263,7 +263,7 @@ fn plan_not_pruning<'a, 'm: 'a>(
             dependency.name, module.coordinate
         );
 
-        let protos = collect_not_denied_files(dependency, context);
+        let protos = collect_not_denied_files(dependency, context)?;
         let allowed_protos = filter_allowed_files(protos, dependency);
 
         for proto in allowed_protos {
@@ -291,7 +291,7 @@ fn plan_pruning<'a, 'm: 'a>(
             dependency.name, module.coordinate
         );
 
-        let protos = collect_not_denied_files(dependency, context);
+        let protos = collect_not_denied_files(dependency, context)?;
         let allowed_protos = filter_allowed_files(protos.clone(), dependency);
 
         let allowed_proto_package_paths = allowed_protos
@@ -367,7 +367,7 @@ fn plan_pruning<'a, 'm: 'a>(
 fn collect_not_denied_files(
     dependency: &ResolvedDependency,
     context: &mut Context,
-) -> Vec<ProtoSource> {
+) -> Result<Vec<ProtoSource>, ProtoError> {
     let module = context.module(&dependency.name);
 
     let mut content_roots = dependency
@@ -391,7 +391,7 @@ fn collect_not_denied_files(
         &checkout.tree,
         content_roots,
         checkout.case_insensitive,
-    )
+    )?
     .into_iter()
     .filter(|proto| {
         if context.should_deny_file(&proto.package_path) {
@@ -407,7 +407,7 @@ fn collect_not_denied_files(
     })
     .collect::<Vec<_>>();
 
-    protos
+    Ok(protos)
 }
 
 enum TreeNode {
@@ -480,7 +480,9 @@ impl TreeNode {
                         if !case_insensitive {
                             return None;
                         }
-                        let mut matches = children.iter().filter(|(name, _)| same_case(name, part));
+                        let mut matches = children
+                            .iter()
+                            .filter(|(name, _)| equal_ignoring_case(name, part));
                         let entry = matches.next()?;
                         matches.next().is_none().then_some(entry)
                     })?;
@@ -502,7 +504,7 @@ impl TreeNode {
     }
 }
 
-fn same_case(a: &OsStr, b: &OsStr) -> bool {
+fn equal_ignoring_case(a: &OsStr, b: &OsStr) -> bool {
     a == b
         || matches!((a.to_str(), b.to_str()), (Some(a), Some(b)) if a.to_lowercase() == b.to_lowercase())
 }
@@ -511,7 +513,7 @@ fn path_eq(a: &Path, b: &Path, case_insensitive: bool) -> bool {
     a == b
         || (case_insensitive
             && a.iter().count() == b.iter().count()
-            && a.iter().zip(b).all(|(a, b)| same_case(a, b)))
+            && a.iter().zip(b).all(|(a, b)| equal_ignoring_case(a, b)))
 }
 
 const MAX_SYMLINK_DEPTH: usize = 40;
@@ -526,7 +528,12 @@ struct ProtoWalk<'a> {
 }
 
 impl ProtoWalk<'_> {
-    fn visit(&mut self, path: PathBuf, node: &TreeNode, package_path: &Path) {
+    fn visit(
+        &mut self,
+        path: PathBuf,
+        node: &TreeNode,
+        package_path: &Path,
+    ) -> Result<(), ProtoError> {
         match node {
             TreeNode::Dir(children) => {
                 let source = self.content_root.join(package_path);
@@ -534,12 +541,17 @@ impl ProtoWalk<'_> {
                     .cutoff
                     .iter()
                     .any(|root| path_eq(root, &source, self.case_insensitive))
-                    || !self.ancestors.insert(path.clone())
                 {
-                    return;
+                    return Ok(());
+                }
+                if !self.ancestors.insert(path.clone()) {
+                    return Err(ProtoError::BadPath(format!(
+                        "symlink cycle at {}",
+                        source.display()
+                    )));
                 }
                 for (name, child) in children {
-                    self.visit(path.join(name), child, &package_path.join(name));
+                    self.visit(path.join(name), child, &package_path.join(name))?;
                 }
                 self.ancestors.remove(&path);
             }
@@ -554,11 +566,15 @@ impl ProtoWalk<'_> {
                     self.case_insensitive,
                     &mut remaining_links,
                 ) {
-                    self.visit(resolved, node, package_path);
+                    // A link directly under its own target would revisit the same subtree.
+                    if !path.starts_with(&resolved) {
+                        self.visit(resolved, node, package_path)?;
+                    }
                 }
             }
             TreeNode::Blob(_) => {}
         }
+        Ok(())
     }
 }
 
@@ -567,7 +583,7 @@ fn proto_sources(
     tree: &TreeNode,
     mut content_roots: Vec<PathBuf>,
     case_insensitive: bool,
-) -> Vec<ProtoSource> {
+) -> Result<Vec<ProtoSource>, ProtoError> {
     content_roots.sort_by_key(|root| root.as_os_str().len());
     content_roots.reverse();
     let mut files = Vec::new();
@@ -587,7 +603,7 @@ fn proto_sources(
                 ancestors: HashSet::new(),
                 files: Vec::new(),
             };
-            walk.visit(path, node, Path::new(""));
+            walk.visit(path, node, Path::new(""))?;
             files.extend(walk.files.into_iter().map(|(package_path, _)| ProtoSource {
                 worktree: worktree.clone(),
                 content_root: content_root.clone(),
@@ -595,7 +611,7 @@ fn proto_sources(
             }));
         }
     }
-    files
+    Ok(files)
 }
 
 /// Extracts the dependencies from a proto file, skipping google/protobuf imports,
@@ -951,6 +967,7 @@ mod tests {
             roots.iter().map(PathBuf::from).collect(),
             case_insensitive,
         )
+        .unwrap()
     }
 
     fn paths(entries: Vec<TreeEntry>) -> Vec<PathBuf> {
@@ -1078,9 +1095,13 @@ mod tests {
             ],
             Path::new(""),
         );
-        for root in ["", "proto"] {
-            assert_eq!(sources(&tree, &[root], false).len(), 1);
-        }
+        let files = sources(&tree, &["proto"], false);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].package_path, Path::new("a.proto"));
+        assert!(matches!(
+            proto_sources(PathBuf::new(), &tree, vec![PathBuf::new()], false),
+            Err(ProtoError::BadPath(message)) if message.contains("symlink cycle")
+        ));
     }
 
     #[test]
