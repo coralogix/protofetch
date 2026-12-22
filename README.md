@@ -106,7 +106,7 @@ This can be changed, but it is heavily discouraged.
 | url            | String   | Mandatory | An address of the repository to checkout protobuf files from                       | `"github.com/coralogix/cx-api-users/"`                  |
 | revision       | String   | Optional  | A revision to checkout, this can either be a tagged version or a commit hash       | `v0.2`                                                  |
 | branch         | Boolean  | Optional  | A branch to checkout, fetches last commit                                          | `feature/v2`                                            |
-| protocol       | String   | Optional  | A protocol to use: [ssh, https]                                                    | `ssh`                                                   |
+| protocol       | String   | Optional  | A protocol to use: [ssh, https]                                                    | `https`                                                 |
 | allow_policies | [String] | Optional  | Allow policy rules (`*` at the beginning or end matches arbitrary directory depth) | `"/prefix/*"`, `"*/subpath/*"`, `"/path/to/file.proto"` |
 | deny_policies  | [String] | Optional  | Deny policy rules (`*` at the beginning or end matches arbitrary directory depth)  | `"/prefix/*"`, `"*/subpath/*"`, `"/path/to/file.proto"` |
 | prune          | bool     | Optional  | Whether to follow proto imports instead of copying by module dependency alone      | `true` / `false`                                        |
@@ -181,7 +181,7 @@ Protofetch removes a trailing slash from `url`. For SSH, it adds `.git` if the r
 
 For HTTPS, Protofetch does not add or remove `.git`. Use the suffix if your server requires it.
 
-Protofetch supports accessing Git repositories using `ssh` or `https`. By default, Protofetch uses `ssh`. You can configure the default Git protocol with the `PROTOFETCH_GIT_PROTOCOL` environment variable.
+Protofetch supports accessing Git repositories using `ssh` or `https`. By default, Protofetch uses `https`. Set `PROTOFETCH_GIT_PROTOCOL=ssh` to keep using an SSH agent for dependencies without an explicit protocol.
 
 It is also possible to set protocol in the `protofetch.toml`, but this should be only necessary if the Git server does not support both protocols. Otherwise, it is better to leave this field unset, to let users choose whichever protocol they prefer.
 

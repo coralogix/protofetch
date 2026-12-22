@@ -6,6 +6,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Use HTTPS for Git dependencies by default. Set `PROTOFETCH_GIT_PROTOCOL=ssh` to retain the previous default. Explicit dependency protocols still take precedence.
+
 ## [0.1.23](https://github.com/coralogix/protofetch/compare/v0.1.22...v0.1.23) - 2026-12-11
 
 ### Fixed
