@@ -1137,8 +1137,7 @@ mod tests {
         let module = ModuleName::new("dep".to_owned());
         let coordinate = Coordinate {
             forge: String::new(),
-            organization: String::new(),
-            repository: "repo".to_owned(),
+            path: "repo".to_owned(),
             protocol: None,
         };
         let mut context = empty_context();
