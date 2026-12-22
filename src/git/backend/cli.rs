@@ -744,7 +744,7 @@ mod tests {
         let repository = ProtoGitRepository::new(
             Box::new(repo),
             "origin".to_owned(),
-            client.path(),
+            client.path().to_path_buf(),
             FileLock::shared(&client.path().join(".lock")).unwrap(),
         );
         repository.fetch_commits(&[&first, &second]).unwrap();
@@ -770,7 +770,7 @@ mod tests {
         let repository = ProtoGitRepository::new(
             Box::new(repo),
             "origin".to_owned(),
-            client.path(),
+            client.path().to_path_buf(),
             FileLock::shared(&client.path().join(".lock")).unwrap(),
         );
 
