@@ -8,6 +8,8 @@ use crate::{
 };
 
 pub trait RepositoryCache: Send + Sync {
+    fn is_case_insensitive(&self) -> bool;
+
     fn fetch(
         &self,
         coordinate: &Coordinate,
@@ -37,6 +39,10 @@ impl<T> RepositoryCache for Arc<T>
 where
     T: RepositoryCache + ?Sized,
 {
+    fn is_case_insensitive(&self) -> bool {
+        T::is_case_insensitive(self)
+    }
+
     fn fetch(
         &self,
         coordinate: &Coordinate,

@@ -93,6 +93,54 @@ fn single_file_dep() {
     assert_output_contains(&result, &["proto/hello.proto"]);
 }
 
+#[test]
+fn fetch_with_checkout_symlinks_disabled() {
+    let mut world = TestWorld::from_fixture("single_file_dep");
+    world.fetch_project(LockMode::Update);
+    world
+        .cache_repository("repo1")
+        .config()
+        .unwrap()
+        .set_bool("core.symlinks", false)
+        .unwrap();
+
+    let repo = world.repo_mut("repo1").repository();
+    let parent = repo
+        .find_branch("main", git2::BranchType::Local)
+        .unwrap()
+        .into_reference()
+        .peel_to_commit()
+        .unwrap();
+    let base = parent.tree().unwrap();
+    let mut tree = repo.treebuilder(Some(&base)).unwrap();
+    let target = repo.blob(b"proto").unwrap();
+    tree.insert("alias", target, 0o120000).unwrap();
+    let tree = repo.find_tree(tree.write().unwrap()).unwrap();
+    let sig = parent.author();
+    let commit = repo
+        .commit(
+            Some("refs/heads/main"),
+            &sig,
+            &sig,
+            "add directory link",
+            &tree,
+            &[&parent],
+        )
+        .unwrap();
+
+    world.clear_output();
+    let result = world.fetch_project(LockMode::Update);
+    assert_output_contains(&result, &["proto/hello.proto", "alias/hello.proto"]);
+    let cache = world.cache_repository("repo1");
+    let worktree = cache.find_worktree(&commit.to_string()).unwrap();
+    assert!(worktree
+        .path()
+        .join("alias")
+        .symlink_metadata()
+        .unwrap()
+        .is_file());
+}
+
 /// Two direct deps; repo2 has a transitive dep on repo1 at a different commit.
 ///
 /// repo1 main (commit1): proto/v1.proto

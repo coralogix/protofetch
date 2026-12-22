@@ -8,6 +8,10 @@ use crate::{
 use super::{RepositoryCache, TreeEntry};
 
 impl RepositoryCache for ProtofetchGitCache {
+    fn is_case_insensitive(&self) -> bool {
+        self.is_case_insensitive()
+    }
+
     fn fetch(
         &self,
         coordinate: &Coordinate,
@@ -24,9 +28,7 @@ impl RepositoryCache for ProtofetchGitCache {
         coordinate: &Coordinate,
         commit_hash: &str,
     ) -> anyhow::Result<PathBuf> {
-        let path = self
-            .repository(coordinate)?
-            .create_worktree(coordinate, commit_hash)?;
+        let path = self.repository(coordinate)?.create_worktree(commit_hash)?;
         Ok(path)
     }
 
