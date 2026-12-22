@@ -137,7 +137,7 @@ impl RawConfig {
 }
 
 fn resolve_default_protocol(protocol: Option<Protocol>) -> anyhow::Result<Protocol> {
-    let protocol = protocol.unwrap_or(Protocol::Ssh);
+    let protocol = protocol.unwrap_or(Protocol::Https);
     #[cfg(feature = "git-file-protocol")]
     if protocol == Protocol::File {
         bail!(
@@ -188,8 +188,16 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     #[test]
-    fn default_protocol_none_is_ssh() {
-        assert_eq!(resolve_default_protocol(None).unwrap(), Protocol::Ssh);
+    fn default_protocol_none_is_https() {
+        assert_eq!(resolve_default_protocol(None).unwrap(), Protocol::Https);
+    }
+
+    #[test]
+    fn default_protocol_explicit_ssh() {
+        assert_eq!(
+            resolve_default_protocol(Some(Protocol::Ssh)).unwrap(),
+            Protocol::Ssh
+        );
     }
 
     #[test]
