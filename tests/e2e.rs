@@ -156,16 +156,15 @@ fn fetch_with_checkout_symlinks_disabled() {
     tree.insert("alias", target, 0o120000).unwrap();
     let tree = repo.find_tree(tree.write().unwrap()).unwrap();
     let sig = parent.author();
-    let commit = repo
-        .commit(
-            Some("refs/heads/main"),
-            &sig,
-            &sig,
-            "add directory link",
-            &tree,
-            &[&parent],
-        )
-        .unwrap();
+    repo.commit(
+        Some("refs/heads/main"),
+        &sig,
+        &sig,
+        "add directory link",
+        &tree,
+        &[&parent],
+    )
+    .unwrap();
 
     world.clear_output();
     world
@@ -178,13 +177,7 @@ fn fetch_with_checkout_symlinks_disabled() {
     let result = world.fetch_project(LockMode::Locked);
     assert_output_contains(&result, &["proto/hello.proto", "alias/hello.proto"]);
     let cache = world.cache_repository("repo1");
-    let worktree = cache.find_worktree(&commit.to_string()).unwrap();
-    assert!(worktree
-        .path()
-        .join("alias")
-        .symlink_metadata()
-        .unwrap()
-        .is_file());
+    assert!(cache.worktrees().unwrap().is_empty());
 }
 
 /// Two direct deps; repo2 has a transitive dep on repo1 at a different commit.
@@ -811,21 +804,6 @@ fn cached_fetch_restores_output_without_sources() {
     let after = world.fetch_project(LockMode::Update);
     assert_eq!(after.snapshot_tree(), output_before);
     assert_eq!(world.read_lockfile(), lockfile_before);
-}
-
-/// A cache that lost its worktree directories, such as a CI cache restored
-/// without them, recreates them from the cached repositories.
-#[test]
-fn missing_worktree_is_recreated_from_cache() {
-    let world = TestWorld::from_fixture("locked_mode_uses_pinned_commit");
-    world.fetch_project(LockMode::Locked);
-    world.remove_cached_worktrees();
-    world.clear_output();
-    world.go_offline();
-
-    let result = world.fetch_project(LockMode::Locked);
-
-    assert_output_contains(&result, &["proto/v1.proto"]);
 }
 
 #[test]
