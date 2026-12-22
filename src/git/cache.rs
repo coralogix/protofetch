@@ -86,6 +86,11 @@ impl ProtofetchGitCache {
         Ok(lock)
     }
 
+    pub(crate) fn is_case_insensitive(&self) -> bool {
+        // The API holds ".lock" while copying; alternate casing probes the cache filesystem.
+        self.unversioned_location.join(".LOCK").is_file()
+    }
+
     pub fn clear(&self) -> anyhow::Result<()> {
         std::fs::create_dir_all(&self.unversioned_location)?;
         let _lock = FileLock::exclusive(&self.unversioned_location.join(LOCK_FILE))?;

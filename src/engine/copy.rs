@@ -1,8 +1,7 @@
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet},
     ffi::{OsStr, OsString},
-    fs::File,
-    io::{BufRead as _, BufReader},
+    io::BufRead as _,
     path::{Component, Path, PathBuf},
 };
 
@@ -29,29 +28,19 @@ pub enum ProtoError {
     ThreadPool(#[from] ThreadPoolBuildError),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct ProtoSource {
-    // Base path containing the content root.
-    worktree: PathBuf,
     // Relative path from the base to the content root.
     content_root: PathBuf,
     // Relative path to the .proto file from the content root
     package_path: PathBuf,
-}
-
-impl ProtoSource {
-    fn full_path(&self) -> PathBuf {
-        self.worktree
-            .join(&self.content_root)
-            .join(&self.package_path)
-    }
+    // Object ID of the file's blob.
+    oid: GitOid,
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct ProtoFileMapping<'m> {
-    // Worktree of the dependency
-    worktree: PathBuf,
-    // Relative path of the content root to the worktree
+    // Relative path of the content root to the repository root
     content_root: PathBuf,
     // Relative path of the proto file to the content root
     package_path: PathBuf,
@@ -59,14 +48,11 @@ struct ProtoFileMapping<'m> {
     module: &'m ModuleName,
     // The coordinate of the module this file belongs to, used for error reporting.
     coordinate: &'m Coordinate,
-}
-
-impl<'m> ProtoFileMapping<'m> {
-    fn source_path(&self) -> PathBuf {
-        self.worktree
-            .join(&self.content_root)
-            .join(&self.package_path)
-    }
+    // The commit the module is pinned to; with the coordinate it identifies
+    // the source repository.
+    commit_hash: &'m str,
+    // Object ID of the file's blob.
+    oid: GitOid,
 }
 
 struct Task<'m> {
@@ -88,8 +74,8 @@ where
         .num_threads(parallelism.max(1))
         .build()?
         .install(|| {
-            // Every distinct commit is listed and checked out once, grouped
-            // by repository so each one is opened a single time.
+            // Every distinct commit is listed once, grouped by repository
+            // so each one is opened a single time.
             let mut commits: HashMap<&Coordinate, Vec<&str>> = HashMap::new();
             for module in &resolved.modules {
                 let commits = commits.entry(&module.coordinate).or_default();
@@ -97,43 +83,31 @@ where
                     commits.push(&module.commit_hash);
                 }
             }
-            let per_coordinate = commits
+            let case_insensitive = cache.is_case_insensitive();
+            let files = commits
                 .par_iter()
                 .map(|(coordinate, commits)| {
-                    let mut worktrees = Vec::with_capacity(commits.len());
                     for commit in commits {
-                        let worktree = cache
+                        cache
                             .create_worktree(coordinate, commit)
                             .map_err(ProtoError::Cache)?;
-                        worktrees.push(worktree);
                     }
                     let trees = cache
                         .list_trees(coordinate, commits)
                         .map_err(ProtoError::Cache)?;
-                    Ok((*coordinate, commits, worktrees, trees))
+                    let files = commits
+                        .iter()
+                        .zip(trees)
+                        .map(|(commit, tree)| {
+                            ((*coordinate, *commit), TreeNode::from_entries(tree))
+                        })
+                        .collect::<Vec<_>>();
+                    Ok(files)
                 })
-                .collect::<Result<Vec<_>, ProtoError>>()?;
-
-            let mut checkouts = HashMap::with_capacity(resolved.modules.len());
-            for (coordinate, commits, coordinate_worktrees, coordinate_files) in per_coordinate {
-                for ((commit, worktree), entries) in commits
-                    .iter()
-                    .zip(coordinate_worktrees)
-                    .zip(coordinate_files)
-                {
-                    let tree = TreeNode::from_entries(entries, &worktree);
-                    // Git writes ".git"; alternate casing probes the checkout's filesystem.
-                    let case_insensitive = worktree.join(".GIT").is_file();
-                    checkouts.insert(
-                        (coordinate, *commit),
-                        Checkout {
-                            worktree,
-                            tree,
-                            case_insensitive,
-                        },
-                    );
-                }
-            }
+                .collect::<Result<Vec<_>, ProtoError>>()?
+                .into_iter()
+                .flatten()
+                .collect();
 
             let modules = resolved
                 .modules
@@ -142,7 +116,9 @@ where
                 .collect::<HashMap<_, _>>();
 
             let mut context = Context {
-                checkouts,
+                cache: &cache,
+                files,
+                case_insensitive,
                 modules,
                 plan: Vec::new(),
                 by_source: HashMap::new(),
@@ -158,7 +134,7 @@ where
 
             context.report_unresolved_imports();
 
-            copy_files(context.plan, proto_dir)
+            copy_files(context.plan, proto_dir, &cache)
         })
 }
 
@@ -268,11 +244,12 @@ fn plan_not_pruning<'a, 'm: 'a>(
 
         for proto in allowed_protos {
             context.add_mapping(ProtoFileMapping {
-                worktree: proto.worktree,
                 content_root: proto.content_root,
                 package_path: proto.package_path,
                 module: &module.name,
                 coordinate: &module.coordinate,
+                commit_hash: &module.commit_hash,
+                oid: proto.oid,
             });
         }
 
@@ -324,41 +301,53 @@ fn plan_pruning<'a, 'm: 'a>(
             .map(|proto| (proto.package_path.clone(), proto))
             .collect::<HashMap<_, _>>();
 
-        let mut copied_files = false;
         let (child_prune_context, result) =
             context.with_maybe_prune_context(child_prune_context, |context| {
                 let prune_context = context
                     .active_prune()
                     .expect("Pruning context must exist at this point");
-                let mut queue = prune_context
-                    .remaining
-                    .iter()
-                    .cloned()
-                    .collect::<VecDeque<_>>();
+                let mut copied_files = false;
+                let mut queue = prune_context.remaining.iter().cloned().collect::<Vec<_>>();
 
-                while let Some(needed) = queue.pop_front() {
-                    if let Some(proto) = candidate_protos.remove(&needed) {
+                // Breadth-first, one batched read per level of imports.
+                while !queue.is_empty() {
+                    let level = queue
+                        .drain(..)
+                        .filter_map(|needed| candidate_protos.remove(&needed))
+                        .collect::<Vec<_>>();
+                    let oids = level
+                        .iter()
+                        .map(|proto| proto.oid.clone())
+                        .collect::<Vec<_>>();
+                    let contents = context
+                        .cache
+                        .read_blobs(&module.coordinate, &oids)
+                        .map_err(ProtoError::Cache)?;
+                    for (proto, content) in level.into_iter().zip(contents) {
                         copied_files = true;
-                        let prune_context = context.active_prune_mut().unwrap();
-                        for dependency in extract_proto_dependencies(&proto.full_path())? {
+                        let prune_context = context
+                            .active_prune_mut()
+                            .expect("prune context is on the stack");
+                        for dependency in extract_proto_dependencies(&content)? {
                             if !prune_context.seen.contains(&dependency) {
-                                queue.push_back(dependency.clone());
+                                queue.push(dependency.clone());
                                 prune_context.remaining.insert(dependency);
                             }
                         }
                         context.add_mapping(ProtoFileMapping {
-                            worktree: proto.worktree,
                             content_root: proto.content_root,
                             package_path: proto.package_path,
                             module: &module.name,
                             coordinate: &module.coordinate,
+                            commit_hash: &module.commit_hash,
+                            oid: proto.oid,
                         });
                     }
                 }
-                Ok::<_, ProtoError>(())
+                Ok::<_, ProtoError>(copied_files)
             });
 
-        result?;
+        let copied_files = result?;
 
         Ok((child_prune_context, copied_files))
     })
@@ -381,31 +370,27 @@ fn collect_not_denied_files(
         content_roots.push(PathBuf::default());
     }
 
-    let checkout = context
-        .checkouts
-        .get(&(&module.coordinate, module.commit_hash.as_str()))
-        .expect("Internal invariant violated: no checkout for the already resolved module");
+    let key = (&module.coordinate, module.commit_hash.as_str());
+    let files = context
+        .files
+        .get(&key)
+        .expect("no tree listed for a resolved module");
 
-    let protos = proto_sources(
-        checkout.worktree.clone(),
-        &checkout.tree,
-        content_roots,
-        checkout.case_insensitive,
-    )?
-    .into_iter()
-    .filter(|proto| {
-        if context.should_deny_file(&proto.package_path) {
-            trace!(
-                "Denied proto file {} for dependency {}",
-                proto.package_path.display(),
-                dependency.name,
-            );
-            false
-        } else {
-            true
-        }
-    })
-    .collect::<Vec<_>>();
+    let protos = proto_sources(files, content_roots, context.case_insensitive)?
+        .into_iter()
+        .filter(|proto| {
+            if context.should_deny_file(&proto.package_path) {
+                trace!(
+                    "Denied proto file {} for dependency {}",
+                    proto.package_path.display(),
+                    dependency.name,
+                );
+                false
+            } else {
+                true
+            }
+        })
+        .collect::<Vec<_>>();
 
     Ok(protos)
 }
@@ -417,7 +402,7 @@ enum TreeNode {
 }
 
 impl TreeNode {
-    fn from_entries(entries: Vec<TreeEntry>, worktree: &Path) -> Self {
+    fn from_entries(entries: Vec<TreeEntry>) -> Self {
         let mut root = Self::Dir(BTreeMap::new());
         for entry in entries {
             let mut node = &mut root;
@@ -427,17 +412,9 @@ impl TreeNode {
                     unreachable!("git tree entry has a non-directory parent");
                 };
                 if components.peek().is_none() {
-                    // A checkout with symlinks disabled stores the link target as a file.
                     let leaf = match entry.kind {
-                        TreeEntryKind::Symlink { target }
-                            if !worktree
-                                .join(&entry.path)
-                                .symlink_metadata()
-                                .is_ok_and(|m| m.is_file()) =>
-                        {
-                            Self::Link(target)
-                        }
-                        _ => Self::Blob(entry.oid),
+                        TreeEntryKind::Symlink { target } => Self::Link(target),
+                        TreeEntryKind::Blob => Self::Blob(entry.oid),
                     };
                     children.insert(part.to_owned(), leaf);
                     break;
@@ -579,7 +556,6 @@ impl ProtoWalk<'_> {
 }
 
 fn proto_sources(
-    worktree: PathBuf,
     tree: &TreeNode,
     mut content_roots: Vec<PathBuf>,
     case_insensitive: bool,
@@ -604,11 +580,15 @@ fn proto_sources(
                 files: Vec::new(),
             };
             walk.visit(path, node, Path::new(""))?;
-            files.extend(walk.files.into_iter().map(|(package_path, _)| ProtoSource {
-                worktree: worktree.clone(),
-                content_root: content_root.clone(),
-                package_path,
-            }));
+            files.extend(
+                walk.files
+                    .into_iter()
+                    .map(|(package_path, oid)| ProtoSource {
+                        oid,
+                        content_root: content_root.clone(),
+                        package_path,
+                    }),
+            );
         }
     }
     Ok(files)
@@ -616,9 +596,9 @@ fn proto_sources(
 
 /// Extracts the dependencies from a proto file, skipping google/protobuf imports,
 /// since these are provided by default by protoc.
-fn extract_proto_dependencies(file: &Path) -> Result<Vec<PathBuf>, ProtoError> {
+fn extract_proto_dependencies(content: &[u8]) -> Result<Vec<PathBuf>, ProtoError> {
     let mut dependencies = Vec::new();
-    let mut reader = BufReader::new(File::open(file)?);
+    let mut reader = content;
     let mut line = String::new();
     while reader.read_line(&mut line)? > 0 {
         if let Some(rest) = line.strip_prefix("import ") {
@@ -663,11 +643,15 @@ fn filter_allowed_files(
         .collect::<Vec<_>>()
 }
 
-// Targets in the plan are unique paths (see Context::add_mapping), so the copies
-// can run in parallel on the copy thread pool. On case-insensitive filesystems,
-// targets differing only by case still share a file, and which one wins is not
-// deterministic.
-fn copy_files(plan: Vec<ProtoFileMapping<'_>>, proto_dir: PathBuf) -> Result<(), ProtoError> {
+// Targets in the plan are unique paths (see Context::add_mapping), so the
+// writes can run in parallel, one batched read per repository. On
+// case-insensitive filesystems, targets differing only by case still share a
+// file, and which one wins is not deterministic.
+fn copy_files(
+    plan: Vec<ProtoFileMapping<'_>>,
+    proto_dir: PathBuf,
+    cache: &dyn RepositoryCache,
+) -> Result<(), ProtoError> {
     debug_assert!(
         plan.iter()
             .map(|mapping| &mapping.package_path)
@@ -676,51 +660,55 @@ fn copy_files(plan: Vec<ProtoFileMapping<'_>>, proto_dir: PathBuf) -> Result<(),
             == plan.len(),
         "Internal invariant violated: duplicate targets in the copy plan"
     );
-    plan.into_par_iter().try_for_each(|mapping| {
-        trace!(
-            "Copying proto file {} from {}/ for dependency {} ({})",
-            &mapping.package_path.to_string_lossy(),
-            &mapping.content_root.to_string_lossy(),
-            &mapping.module,
-            &mapping.coordinate
-        );
-        let source = mapping
-            .worktree
-            .join(&mapping.content_root)
-            .join(&mapping.package_path);
-        let target = proto_dir.join(&mapping.package_path);
-        let prefix = target.parent().ok_or_else(|| {
-            ProtoError::BadPath(format!(
-                "Bad parent dest file for {}",
-                &target.to_string_lossy()
-            ))
-        })?;
-        std::fs::create_dir_all(prefix)?;
-        std::fs::copy(source, target)?;
-        Ok(())
-    })
-}
-
-fn files_differ(a: &Path, b: &Path) -> Result<bool, ProtoError> {
-    let a = std::fs::read(a)?;
-    let b = std::fs::read(b)?;
-    Ok(a != b)
-}
-
-/// The worktree and enumerated proto files of a distinct (repository, commit).
-struct Checkout {
-    worktree: PathBuf,
-    tree: TreeNode,
-    case_insensitive: bool,
+    let mut by_coordinate: HashMap<&Coordinate, Vec<ProtoFileMapping>> = HashMap::new();
+    for mapping in plan {
+        by_coordinate
+            .entry(mapping.coordinate)
+            .or_default()
+            .push(mapping);
+    }
+    by_coordinate
+        .into_par_iter()
+        .try_for_each(|(coordinate, mappings)| {
+            let oids = mappings
+                .iter()
+                .map(|mapping| mapping.oid.clone())
+                .collect::<Vec<_>>();
+            let contents = cache
+                .read_blobs(coordinate, &oids)
+                .map_err(ProtoError::Cache)?;
+            for (mapping, content) in mappings.iter().zip(contents) {
+                trace!(
+                    "Copying proto file {} from {}/ for dependency {} ({})",
+                    &mapping.package_path.to_string_lossy(),
+                    &mapping.content_root.to_string_lossy(),
+                    &mapping.module,
+                    &mapping.coordinate
+                );
+                let target = proto_dir.join(&mapping.package_path);
+                let prefix = target.parent().ok_or_else(|| {
+                    ProtoError::BadPath(format!(
+                        "Bad parent dest file for {}",
+                        &target.to_string_lossy()
+                    ))
+                })?;
+                std::fs::create_dir_all(prefix)?;
+                std::fs::write(target, content)?;
+            }
+            Ok(())
+        })
 }
 
 struct Context<'m> {
-    checkouts: HashMap<(&'m Coordinate, &'m str), Checkout>,
+    cache: &'m dyn RepositoryCache,
+    // The .proto files of every listed (repository, commit).
+    files: HashMap<(&'m Coordinate, &'m str), TreeNode>,
+    case_insensitive: bool,
     modules: HashMap<ModuleName, &'m ResolvedModule>,
     // The plan of which files to copy from where to where
     plan: Vec<ProtoFileMapping<'m>>,
-    // Maps source paths to their index in the plan.
-    by_source: HashMap<PathBuf, usize>,
+    // Maps source identities to their index in the plan.
+    by_source: HashMap<(&'m Coordinate, &'m str, PathBuf), usize>,
     // Maps target paths to their index in the plan.
     by_target: HashMap<PathBuf, usize>,
     deny_policies: Vec<&'m DenyPolicies>,
@@ -738,11 +726,15 @@ impl<'m> Context<'m> {
     }
 
     fn add_mapping(&mut self, mapping: ProtoFileMapping<'m>) {
-        let mut source_path = mapping.worktree.clone();
-        source_path.push(&mapping.content_root);
-        source_path.push(&mapping.package_path);
+        // The identity of a source file: its repository, and the path of the
+        // file within it (content root plus package path).
+        let source = (
+            mapping.coordinate,
+            mapping.commit_hash,
+            mapping.content_root.join(&mapping.package_path),
+        );
 
-        if let Some(existing) = self.by_source.get(&source_path) {
+        if let Some(existing) = self.by_source.get(&source) {
             let existing = &self.plan[*existing];
             if existing.package_path != mapping.package_path {
                 warn!(
@@ -757,10 +749,13 @@ impl<'m> Context<'m> {
         }
         let already_planned = if let Some(existing) = self.by_target.get(&mapping.package_path) {
             let existing = &self.plan[*existing];
-            if existing.worktree != mapping.worktree
+            if existing.coordinate != mapping.coordinate
+                || existing.commit_hash != mapping.commit_hash
                 || existing.content_root != mapping.content_root
             {
-                if files_differ(&existing.source_path(), &mapping.source_path()).unwrap_or(true) {
+                // Object IDs are content addresses, so equal IDs guarantee
+                // equal contents.
+                if existing.oid != mapping.oid {
                     warn!(
                         "Discarded conflicting source {} ({}) in favor of {} ({}) for {}",
                         mapping.module,
@@ -798,7 +793,7 @@ impl<'m> Context<'m> {
         }
 
         let index = self.plan.len();
-        self.by_source.insert(source_path, index);
+        self.by_source.insert(source, index);
         self.by_target.insert(mapping.package_path.clone(), index);
         self.plan.push(mapping);
     }
@@ -919,7 +914,6 @@ impl<'m> Context<'m> {
 
 struct PruneContext<'m> {
     root: &'m ResolvedModule,
-    // Set of files that are still needed in the current pruning.
     remaining: HashSet<PathBuf>,
     seen: HashSet<PathBuf>,
 }
@@ -937,9 +931,10 @@ impl<'m> PruneContext<'m> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::protofetch::RevisionSpecification;
 
     fn oid(n: u8) -> GitOid {
-        GitOid::from_hex(n.to_string().repeat(40))
+        GitOid::from_hex(format!("{n:040x}"))
     }
 
     fn blob(path: &str, n: u8) -> TreeEntry {
@@ -962,7 +957,6 @@ mod tests {
 
     fn sources(tree: &TreeNode, roots: &[&str], case_insensitive: bool) -> Vec<ProtoSource> {
         proto_sources(
-            PathBuf::new(),
             tree,
             roots.iter().map(PathBuf::from).collect(),
             case_insensitive,
@@ -971,7 +965,7 @@ mod tests {
     }
 
     fn paths(entries: Vec<TreeEntry>) -> Vec<PathBuf> {
-        let tree = TreeNode::from_entries(entries, Path::new(""));
+        let tree = TreeNode::from_entries(entries);
         sources(&tree, &[""], false)
             .into_iter()
             .map(|source| source.package_path)
@@ -1029,14 +1023,11 @@ mod tests {
 
     #[test]
     fn attributes_paths_to_the_deepest_directory_root() {
-        let tree = TreeNode::from_entries(
-            vec![
-                blob("real/pkg/a.proto", 1),
-                blob("x.proto", 2),
-                symlink("linked", "real", 3),
-            ],
-            Path::new(""),
-        );
+        let tree = TreeNode::from_entries(vec![
+            blob("real/pkg/a.proto", 1),
+            blob("x.proto", 2),
+            symlink("linked", "real", 3),
+        ]);
         let actual = sources(&tree, &["", "linked/pkg", "x.proto"], false)
             .into_iter()
             .map(|source| (source.content_root, source.package_path))
@@ -1053,10 +1044,10 @@ mod tests {
 
     #[test]
     fn longest_content_root_is_first_for_colliding_outputs() {
-        let tree = TreeNode::from_entries(
-            vec![blob("a/types.proto", 1), blob("longer/types.proto", 2)],
-            Path::new(""),
-        );
+        let tree = TreeNode::from_entries(vec![
+            blob("a/types.proto", 1),
+            blob("longer/types.proto", 2),
+        ]);
         assert_eq!(
             sources(&tree, &["a", "longer"], false)[0].content_root,
             Path::new("longer")
@@ -1065,15 +1056,12 @@ mod tests {
 
     #[test]
     fn resolves_intermediate_symlink_before_parent_component() {
-        let tree = TreeNode::from_entries(
-            vec![
-                symlink("alias.proto", "dir/../a.proto", 3),
-                symlink("dir", "real/sub", 4),
-                blob("real/a.proto", 1),
-                blob("real/sub/other.proto", 2),
-            ],
-            Path::new(""),
-        );
+        let tree = TreeNode::from_entries(vec![
+            symlink("alias.proto", "dir/../a.proto", 3),
+            symlink("dir", "real/sub", 4),
+            blob("real/a.proto", 1),
+            blob("real/sub/other.proto", 2),
+        ]);
         let mut remaining_links = MAX_SYMLINK_DEPTH;
         let resolved = tree.resolve(
             PathBuf::new(),
@@ -1086,27 +1074,24 @@ mod tests {
 
     #[test]
     fn unrelated_symlink_cycle_does_not_break_selected_root() {
-        let tree = TreeNode::from_entries(
-            vec![
-                blob("proto/a.proto", 1),
-                blob("b/f.txt", 2),
-                symlink("a/l", "../b", 3),
-                symlink("b/m", "../a", 4),
-            ],
-            Path::new(""),
-        );
+        let tree = TreeNode::from_entries(vec![
+            blob("proto/a.proto", 1),
+            blob("b/f.txt", 2),
+            symlink("a/l", "../b", 3),
+            symlink("b/m", "../a", 4),
+        ]);
         let files = sources(&tree, &["proto"], false);
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].package_path, Path::new("a.proto"));
         assert!(matches!(
-            proto_sources(PathBuf::new(), &tree, vec![PathBuf::new()], false),
+            proto_sources(&tree, vec![PathBuf::new()], false),
             Err(ProtoError::BadPath(message)) if message.contains("symlink cycle")
         ));
     }
 
     #[test]
     fn resolves_content_root_spelling_on_case_insensitive_checkout() {
-        let tree = TreeNode::from_entries(vec![blob("proto/types.proto", 1)], Path::new(""));
+        let tree = TreeNode::from_entries(vec![blob("proto/types.proto", 1)]);
         assert!(sources(&tree, &["Proto"], false).is_empty());
         let files = sources(&tree, &["", "Proto"], true);
         assert_eq!(files.len(), 1);
@@ -1114,37 +1099,100 @@ mod tests {
         assert_eq!(files[0].package_path, Path::new("types.proto"));
     }
 
+    struct NoCache;
+
+    impl RepositoryCache for NoCache {
+        fn is_case_insensitive(&self) -> bool {
+            false
+        }
+
+        fn fetch(&self, _: &Coordinate, _: &RevisionSpecification, _: &str) -> anyhow::Result<()> {
+            unreachable!()
+        }
+        fn create_worktree(&self, _: &Coordinate, _: &str) -> anyhow::Result<std::path::PathBuf> {
+            unreachable!()
+        }
+        fn list_trees(&self, _: &Coordinate, _: &[&str]) -> anyhow::Result<Vec<Vec<TreeEntry>>> {
+            unreachable!()
+        }
+        fn read_blobs(&self, _: &Coordinate, _: &[GitOid]) -> anyhow::Result<Vec<Vec<u8>>> {
+            unreachable!()
+        }
+    }
+
+    fn empty_context() -> Context<'static> {
+        Context {
+            cache: &NoCache,
+            files: HashMap::new(),
+            case_insensitive: false,
+            modules: HashMap::new(),
+            plan: Vec::new(),
+            by_source: HashMap::new(),
+            by_target: HashMap::new(),
+            deny_policies: Vec::new(),
+            active_prunes: Vec::new(),
+            active_dependencies: Vec::new(),
+            additional_transitive_dependencies: Vec::new(),
+            unresolved_imports: Vec::new(),
+        }
+    }
+
+    fn mapping<'m>(
+        module: &'m ModuleName,
+        coordinate: &'m Coordinate,
+        commit_hash: &'m str,
+        oid_value: u8,
+    ) -> ProtoFileMapping<'m> {
+        ProtoFileMapping {
+            content_root: PathBuf::default(),
+            package_path: PathBuf::from("pkg/a.proto"),
+            module,
+            coordinate,
+            commit_hash,
+            oid: oid(oid_value),
+        }
+    }
+
     #[test]
-    fn skips_directory_symlink_checked_out_as_regular_file() {
-        let worktree = tempfile::tempdir().unwrap();
-        std::fs::write(worktree.path().join("alias"), "proto").unwrap();
-        let tree = TreeNode::from_entries(
-            vec![symlink("alias", "proto", 2), blob("proto/types.proto", 1)],
-            worktree.path(),
-        );
-        let files = sources(&tree, &[""], false);
-        assert_eq!(files.len(), 1);
-        assert_eq!(files[0].package_path, Path::new("proto/types.proto"));
+    fn add_mapping_discards_a_conflicting_source_by_object_id() {
+        let module = ModuleName::new("dep".to_owned());
+        let coordinate = Coordinate {
+            forge: String::new(),
+            path: "repo".to_owned(),
+            protocol: None,
+        };
+        let mut context = empty_context();
+        context.add_mapping(mapping(&module, &coordinate, "aaa", 1));
+        // Same target from another commit, with a different blob: discarded.
+        context.add_mapping(mapping(&module, &coordinate, "bbb", 2));
+
+        assert_eq!(context.plan.len(), 1);
+        assert_eq!(context.plan[0].oid, oid(1));
+
+        // The same blob through another root is the same content, also
+        // discarded, without changing the plan.
+        context.add_mapping(mapping(&module, &coordinate, "aaa", 1));
+        assert_eq!(context.plan.len(), 1);
+
+        // A different target from the same source is added.
+        let mut second = mapping(&module, &coordinate, "aaa", 1);
+        second.package_path = PathBuf::from("pkg/b.proto");
+        context.add_mapping(second);
+        assert_eq!(context.plan.len(), 2);
     }
 
     #[test]
     fn extract_proto_dependencies_handles_import_modifiers() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("service.proto");
-        std::fs::write(
-            &file,
-            r#"syntax = "proto3";
+        let content = br#"syntax = "proto3";
 import "plain.proto";
 import public "foo/public.proto";
 import weak "foo/weak.proto";
 import "google/protobuf/empty.proto";
 message Service {}
-"#,
-        )
-        .unwrap();
+"#;
 
         assert_eq!(
-            extract_proto_dependencies(&file).unwrap(),
+            extract_proto_dependencies(content).unwrap(),
             vec![
                 PathBuf::from("plain.proto"),
                 PathBuf::from("foo/public.proto"),

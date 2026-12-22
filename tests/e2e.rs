@@ -176,8 +176,7 @@ fn fetch_with_checkout_symlinks_disabled() {
         ]))
         .unwrap();
     let result = world.fetch_project(LockMode::Locked);
-    assert_output_contains(&result, &["proto/hello.proto"]);
-    assert_output_excludes(&result, &["alias/hello.proto"]);
+    assert_output_contains(&result, &["proto/hello.proto", "alias/hello.proto"]);
     let cache = world.cache_repository("repo1");
     let worktree = cache.find_worktree(&commit.to_string()).unwrap();
     assert!(worktree

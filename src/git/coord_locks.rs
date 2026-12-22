@@ -4,10 +4,11 @@ use crate::flock::{Error, FileLock};
 
 /// Cross-process locks, one per host and repository path in the cache.
 ///
-/// Fetching into a cached bare repo or creating/resetting one of its worktrees
-/// holds that repo's lock (reading worktree files afterwards does not), so
-/// protofetch runs sharing a cache (for example parallel Cargo build scripts)
-/// only wait for each other when they need the same repository.
+/// Fetching into a cached bare repo, creating or resetting one of its
+/// worktrees, listing its trees, or reading its blobs holds that repo's
+/// lock, so protofetch runs sharing a cache (for example parallel Cargo
+/// build scripts) only wait for each other when they need the same
+/// repository.
 ///
 /// Callers use the same key for the repository and its lock.
 pub struct CoordinateLocks {
