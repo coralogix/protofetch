@@ -20,7 +20,13 @@ use crate::{
 /// v2 cannot deepen. Bump it only when an existing directory changes meaning: a new kind
 /// of repository (a partial clone, for example) belongs in a new directory next to
 /// `repositories`, which older v3 releases never open.
-const CACHE_VERSION: &str = "v3";
+///
+/// v4: the cache key was shortened from a full 64-character SHA-256 hex digest to its
+/// first 32 characters. libgit2 2.0 (via git2 0.22, RUSTSEC-2026-0706) rejects opening a
+/// worktree whose gitdir cannot fit `<path> + "objects/pack/pack-.pack.lock" + 64` within
+/// Windows' MAX_PATH; the long keys pushed `repositories/<key>/worktrees/<commit>/` past
+/// that budget. 128 bits of digest remain far beyond any realistic collision risk.
+const CACHE_VERSION: &str = "v4";
 const LOCK_FILE: &str = ".lock";
 
 pub struct ProtofetchGitCache {
@@ -175,7 +181,8 @@ impl ProtofetchGitCache {
 
 /// Use the exact Git URL as the cache identity without putting it in filesystem paths.
 fn cache_key(url: &str) -> String {
-    format!("{:x}", Sha256::digest(url.as_bytes()))
+    // Truncated to 128 bits: see CACHE_VERSION for why the key must stay short.
+    format!("{:x}", Sha256::digest(url.as_bytes()))[..32].to_string()
 }
 
 #[allow(dead_code)]
@@ -252,19 +259,19 @@ mod tests {
         for (url, expected) in [
             (
                 "https://github.com/org/repo",
-                "bdb72e6e68b80f9ed3bbdb0ad1d2f8b4fac8ade379eb82182de40a3357a2d3b3",
+                "bdb72e6e68b80f9ed3bbdb0ad1d2f8b4",
             ),
             (
                 "ssh://git@github.com/org/repo.git",
-                "bd03e035bf19a3fcb9b88c649a9d330754828d10630483cd6e7e460500e092e8",
+                "bd03e035bf19a3fcb9b88c649a9d3307",
             ),
             (
                 "https://gitlab.example.com/a/b/c",
-                "aaa21dc73b049e59c213607a8f79312effa204069144237dd4ee675ad3da718b",
+                "aaa21dc73b049e59c213607a8f79312e",
             ),
             (
                 "https://gitlab.example.com:8569/a/b/c",
-                "003c4add1f43b65bd9f1b69ee6eeac2db3f61e273030213468d6029b61f00bba",
+                "003c4add1f43b65bd9f1b69ee6eeac2d",
             ),
         ] {
             assert_eq!(cache_key(url), expected, "{url}");

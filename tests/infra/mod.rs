@@ -144,7 +144,7 @@ impl TestWorld {
 
     /// The versioned root of protofetch's cache layout.
     fn cache_root(&self) -> PathBuf {
-        self.cache.path().join("v3")
+        self.cache.path().join("v4")
     }
 
     /// Open the cached bare repository protofetch keeps for the fixture repo `name`.
