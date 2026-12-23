@@ -133,9 +133,9 @@ impl TestWorld {
         fs::rename(self.remotes.path(), self.project.path().join("hidden")).unwrap();
     }
 
-    /// Delete the cached worktrees but keep the repositories that register them.
-    pub fn remove_cached_worktrees(&self) {
-        fs::remove_dir_all(self.cache_root().join("worktrees")).unwrap();
+    /// Delete the cached worktrees but keep the repository that registers them.
+    pub fn remove_cached_worktrees(&self, name: &str) {
+        fs::remove_dir_all(self.cache_repository(name).path().join("w")).unwrap();
     }
 
     pub fn clear_output(&self) {
@@ -144,7 +144,7 @@ impl TestWorld {
 
     /// The versioned root of protofetch's cache layout.
     fn cache_root(&self) -> PathBuf {
-        self.cache.path().join("v3")
+        self.cache.path().join("v4")
     }
 
     /// Open the cached bare repository protofetch keeps for the fixture repo `name`.
@@ -155,7 +155,7 @@ impl TestWorld {
         } else {
             format!("file:///{base}/{name}")
         };
-        fs::read_dir(self.cache_root().join("repositories"))
+        fs::read_dir(self.cache_root().join("r"))
             .expect("list cached repositories")
             .map(|entry| {
                 Repository::open_bare(entry.expect("read cache entry").path())
