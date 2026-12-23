@@ -725,7 +725,7 @@ fn cached_fetch_restores_output_without_sources() {
 fn missing_worktree_is_recreated_from_cache() {
     let world = TestWorld::from_fixture("locked_mode_uses_pinned_commit");
     world.fetch_project(LockMode::Locked);
-    world.remove_cached_worktrees();
+    world.remove_cached_worktrees("repo1");
     world.clear_output();
     world.go_offline();
 

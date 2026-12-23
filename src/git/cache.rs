@@ -21,11 +21,10 @@ use crate::{
 /// of repository (a partial clone, for example) belongs in a new directory next to
 /// `repositories`, which older v3 releases never open.
 ///
-/// v4: the cache key was shortened from a full 64-character SHA-256 hex digest to its
-/// first 32 characters. libgit2 2.0 (via git2 0.22, RUSTSEC-2026-0706) rejects opening a
-/// worktree whose gitdir cannot fit `<path> + "objects/pack/pack-.pack.lock" + 64` within
-/// Windows' MAX_PATH; the long keys pushed `repositories/<key>/worktrees/<commit>/` past
-/// that budget. 128 bits of digest remain far beyond any realistic collision risk.
+/// v4 uses the first 32 hex characters of the SHA-256 cache key. It stores bare
+/// repositories at `r/<key>/` and checkouts at `r/<key>/w/<commit>/`. The shorter
+/// paths leave more room under Windows' MAX_PATH. libgit2 2.0 requires room in the
+/// worktree gitdir path for `objects/pack/pack-.pack.lock` and a 64-character object ID.
 const CACHE_VERSION: &str = "v4";
 const LOCK_FILE: &str = ".lock";
 
@@ -122,7 +121,11 @@ impl ProtofetchGitCache {
         let url = entry.to_git_url(self.default_protocol);
         let key = cache_key(&url);
         let lock = self.coord_locks.lock(&key)?;
-        let path = self.repositories_path().join(&key);
+        let path = self
+            .unversioned_location
+            .join(CACHE_VERSION)
+            .join("r")
+            .join(key);
 
         let repo = if path.exists() {
             self.open_entry(&path, &url)?
@@ -130,24 +133,8 @@ impl ProtofetchGitCache {
             self.create_repo(&path, &url)?
         };
 
-        let worktrees = self.worktrees_path().join(key);
+        let worktrees = path.join("w");
         Ok(ProtoGitRepository::new(repo, url, worktrees, lock))
-    }
-
-    fn root_path(&self) -> PathBuf {
-        self.unversioned_location.join(CACHE_VERSION)
-    }
-
-    fn repositories_path(&self) -> PathBuf {
-        let mut path = self.root_path();
-        path.push("repositories");
-        path
-    }
-
-    fn worktrees_path(&self) -> PathBuf {
-        let mut path = self.root_path();
-        path.push("worktrees");
-        path
     }
 
     fn open_entry(&self, path: &Path, url: &str) -> Result<Box<dyn GitRepository>, CacheError> {
@@ -233,7 +220,7 @@ mod tests {
     fn clear_keeps_only_the_lock_file() {
         let dir = tempfile::tempdir().unwrap();
         let cache = cache(&dir);
-        std::fs::create_dir_all(dir.path().join(CACHE_VERSION).join("repositories/x")).unwrap();
+        std::fs::create_dir_all(dir.path().join(CACHE_VERSION).join("r/x")).unwrap();
 
         cache.clear().unwrap();
 
